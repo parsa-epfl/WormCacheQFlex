@@ -26,11 +26,11 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
 use worm_cache::arch::{ISA, MiscRegs, PageSize, TranslationResult};
 use worm_cache::components::cache_hierarchy::mmu::MMUFlushMode;
-use worm_cache::components::cache_hierarchy::mmu::gem5_tlb::{Gem5L1TLBs, Gem5TLBEntry};
+use worm_cache::components::cache_hierarchy::mmu::gem5_tlb::{Gem5TLBEntry, Gem5TLBs};
 use worm_cache::components::cache_hierarchy::mmu::tlb::AddressSpaceID;
-use worm_cache::parameter::{DTLB_ASSO, ITLB_ASSO};
+use worm_cache::parameter::{DTLB_ASSO, ITLB_ASSO, STLB_ASSO, STLB_SET};
 
-type Tlbs = Gem5L1TLBs<ITLB_ASSO, DTLB_ASSO>;
+type Tlbs = Gem5TLBs<ITLB_ASSO, DTLB_ASSO, STLB_SET, STLB_ASSO>;
 
 // The translation of the trace line being replayed.
 #[derive(Default, Clone)]
@@ -228,6 +228,9 @@ fn replay_trace(tlbs: &mut Tlbs, is_instruction: bool, trace: &str, out_trace: &
                 });
 
                 let before = tlb_entries(tlbs, is_instruction).to_vec();
+                // The traces are per L1 TLB, so this test does not cover the L2 TLB.
+                // Keep it empty: every L1 miss then takes the trace's translation.
+                tlbs.stlb.flush(MMUFlushMode::All);
                 tlbs.access::<TraceISA>(va, ts, is_instruction);
                 let after = tlb_entries(tlbs, is_instruction);
 

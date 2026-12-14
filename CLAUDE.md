@@ -41,8 +41,9 @@ gem5-integration work described in `../docs/gem5_conversion/`:
 - gem5 mode is the compile-time constant `GEM5_COMPATIBILITY` in `parameter.rs`,
   rendered from the experiment's `--emit-gem` option. When on, the plugin emits
   the `.gem` bundle at each periodic snapshot (`src/chronic/mod.rs`), and
-  `OrdinaryMMU` runs a separate L1 ITLB/DTLB model with real page sizes
-  (`mmu/gem5_tlb.rs`), written to `gem5-tlbs-N.json.zstd` for gem5 TLB restore.
+  `OrdinaryMMU` runs a separate TLB model with real page sizes
+  (`mmu/gem5_tlb.rs`: L1 ITLB/DTLB in front of an L2 TLB), written to
+  `gem5-tlbs-N.json.zstd`. gem5 restores the L2 TLB from it.
 
 ## Layout
 

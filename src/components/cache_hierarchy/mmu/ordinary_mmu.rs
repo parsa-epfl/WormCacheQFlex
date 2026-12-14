@@ -6,7 +6,7 @@ use crate::{arch, parameter};
 
 use super::{
     AbstractMMU, MMUFlushMode, MMUTranslationResult,
-    gem5_tlb::Gem5L1TLBs,
+    gem5_tlb::Gem5TLBs,
     tlb::{self, AddressSpaceID, TLB},
 };
 
@@ -30,7 +30,7 @@ pub struct OrdinaryMMU<
     htlb_1gb: HashMap<u64, (AddressSpaceID, u64)>, // Same to the 2MB page table.
     // Written to its own file (gem5-tlbs-N.json.zstd), not to mmus-N.json.
     #[serde(skip)]
-    gem5_tlbs: Gem5L1TLBs<I_T_ASSO, D_T_ASSO>,
+    gem5_tlbs: Gem5TLBs<I_T_ASSO, D_T_ASSO, S_T_SETS, S_T_ASSO>,
     arch: std::marker::PhantomData<ARCH>,
     // other MMU caches can be also added here as well.
 }
@@ -93,7 +93,7 @@ impl<
             stlb: TLB::new(),
             htbl_2mb: HashMap::default(),
             htlb_1gb: HashMap::default(),
-            gem5_tlbs: Gem5L1TLBs::default(),
+            gem5_tlbs: Gem5TLBs::default(),
             arch: std::marker::PhantomData,
         }
     }
