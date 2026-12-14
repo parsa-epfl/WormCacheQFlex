@@ -288,5 +288,23 @@ impl<
             }
             _ => panic!("Invalid format."),
         };
+
+        // After the MMUs: deserializing an MMU clears its gem5 TLBs.
+        if parameter::GEM5_COMPATIBILITY {
+            let file = std::fs::File::open(format!("{}/gem5-tlbs-{}.json.zstd", name, numa_node_id));
+
+            if file.is_err() {
+                println!("Cannot load the gem5 TLB state. Error: {:?}", file.err());
+                return;
+            }
+
+            let mut file = Decoder::new(file.unwrap()).unwrap();
+
+            let gem5_tlbs: Vec<serde_json::Value> = serde_json::from_reader(&mut file).unwrap();
+
+            for (i, tlbs) in gem5_tlbs.into_iter().enumerate() {
+                unsafe { (*self.mmus[i].get()).deserialize_gem5_tlbs(tlbs) };
+            }
+        }
     }
 }

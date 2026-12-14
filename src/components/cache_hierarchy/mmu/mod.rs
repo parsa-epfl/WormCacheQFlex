@@ -77,6 +77,7 @@ pub trait AbstractMMU {
     fn serialize_gem5_tlbs(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
+    fn deserialize_gem5_tlbs(&mut self, _value: serde_json::Value) {}
 }
 
 pub use l1_fully_associative::FullyAssociativeL1MMU;

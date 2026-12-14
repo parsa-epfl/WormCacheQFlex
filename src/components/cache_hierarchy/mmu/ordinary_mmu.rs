@@ -337,6 +337,10 @@ impl<
         serde_json::to_value(&self.gem5_tlbs).unwrap()
     }
 
+    fn deserialize_gem5_tlbs(&mut self, value: serde_json::Value) {
+        self.gem5_tlbs = serde_json::from_value(value).unwrap();
+    }
+
     fn deserialize(&mut self, value: serde_json::Value) {
         *self = serde_json::from_value(value).unwrap();
     }
