@@ -77,6 +77,18 @@ impl Gem5TLBEntry {
             MMUFlushMode::ByVPNAndASID(vpn, page_count, asid) => {
                 self.asid.check(&asid) && self.covers_any_4k_page(vpn, page_count)
             }
+            // As gem5's range TLBIs (TLBIRMVA::matchEntry): only entries of the
+            // level in the TTL hint. Level 3 maps 4 KiB, 2 maps 2 MiB, 1 maps 1 GiB.
+            MMUFlushMode::ByVPNAtLevel(vpn, page_count, asid, level) => {
+                let entry_level = match self.n {
+                    12 => 3,
+                    21 => 2,
+                    _ => 1,
+                };
+                entry_level == level
+                    && asid.map_or(true, |asid| self.asid.check(&asid))
+                    && self.covers_any_4k_page(vpn, page_count)
+            }
         }
     }
 
@@ -231,7 +243,8 @@ impl<const SETS: usize, const WAYS: usize> Gem5L2TLB<SETS, WAYS> {
             }
             // Only visit the sets that can hold an entry for these pages.
             MMUFlushMode::ByVPN(vpn, page_count)
-            | MMUFlushMode::ByVPNAndASID(vpn, page_count, _) => {
+            | MMUFlushMode::ByVPNAndASID(vpn, page_count, _)
+            | MMUFlushMode::ByVPNAtLevel(vpn, page_count, _, _) => {
                 for n in PAGE_SHIFTS {
                     let first = vpn >> (n - 12);
                     let last = (vpn + page_count).saturating_sub(1) >> (n - 12);
@@ -454,6 +467,25 @@ mod tests {
         let left = |n| vpns(tlb.entries().filter(|e| e.n == n));
         assert_eq!(left(12), vec![0, 1, 2, 13, 14, 15]);
         assert_eq!(left(21), vec![1]);
+    }
+
+    #[test]
+    fn l2_range_flush_with_a_level_hint() {
+        // gem5 (TLBIRMVA::matchEntry): with a TTL level, only entries of that
+        // level are removed.
+        let mut tlb: Gem5L2TLB<4, 8> = Gem5L2TLB::default();
+        let asid = AddressSpaceID::NonGlobal(7);
+        for vpn in 0..4 {
+            tlb.insert(entry(vpn, asid, vpn));
+        }
+        tlb.insert(Gem5TLBEntry { n: 21, ..entry(1, asid, 10) }); // 4 KiB pages 512..1023
+        tlb.flush(MMUFlushMode::ByVPNAtLevel(0, 1024, Some(asid), 3));
+        assert_eq!(vpns(tlb.entries().filter(|e| e.n == 12)), Vec::<u64>::new());
+        assert_eq!(vpns(tlb.entries().filter(|e| e.n == 21)), vec![1]);
+        tlb.flush(MMUFlushMode::ByVPNAtLevel(0, 1024, Some(AddressSpaceID::NonGlobal(8)), 2));
+        assert_eq!(tlb.entries().count(), 1);
+        tlb.flush(MMUFlushMode::ByVPNAtLevel(0, 1024, None, 2));
+        assert_eq!(tlb.entries().count(), 0);
     }
 
     #[test]

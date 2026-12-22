@@ -198,6 +198,28 @@ impl<const SET_COUNT: usize, const ASSO: usize> TLB<SET_COUNT, ASSO> {
         set.insert(vpn, asid, ppn, ts, is_instruction);
     }
 
+    /// Invalidates the entries of pages [vpn, vpn + page_count) whose ASID
+    /// passes `asid_matches`. A range larger than the TLB is done in one pass
+    /// over all entries instead of one lookup per page.
+    fn flush_pages(&mut self, vpn: u64, page_count: u64, asid_matches: impl Fn(&AddressSpaceID) -> bool) {
+        let mut invalidate = |entry: &mut TLBEntry| {
+            if entry.vpn.wrapping_sub(vpn) < page_count && asid_matches(&entry.asid) {
+                entry.valid = false;
+                entry.ts = 0;
+            }
+        };
+        if page_count > SET_COUNT as u64 {
+            for set in self.entries.iter_mut() {
+                set.entries.iter_mut().for_each(&mut invalidate);
+            }
+        } else {
+            for each_page in 0..page_count {
+                let set_index = vpn.wrapping_add(each_page) % SET_COUNT as u64;
+                self.entries[set_index as usize].entries.iter_mut().for_each(&mut invalidate);
+            }
+        }
+    }
+
     pub fn flush(&mut self, mode: MMUFlushMode) {
         match mode {
             MMUFlushMode::All => {
@@ -220,34 +242,16 @@ impl<const SET_COUNT: usize, const ASSO: usize> TLB<SET_COUNT, ASSO> {
                     }
                 }
             }
+            // Every entry of the pages, whatever its ASID.
             MMUFlushMode::ByVPN(vpn, page_count) => {
-                for each_page in 0..page_count {
-                    let vpn = vpn + each_page;
-                    let set_index = vpn % SET_COUNT as u64;
-                    let set = &mut self.entries[set_index as usize];
-                    for entry in set.entries.iter_mut() {
-                        if entry.vpn == vpn {
-                            entry.valid = false;
-                            entry.ts = 0;
-                            break;
-                        }
-                    }
-                }
+                self.flush_pages(vpn, page_count, |_| true);
             }
+            // The entries of the pages for that ASID, and the global ones (TLBI VAE1).
             MMUFlushMode::ByVPNAndASID(vpn, page_count, address_space_id) => {
-                for each_page in 0..page_count {
-                    let vpn = vpn + each_page;
-                    let set_index = vpn % SET_COUNT as u64;
-                    let set = &mut self.entries[set_index as usize];
-                    for entry in set.entries.iter_mut() {
-                        if entry.vpn == vpn && entry.asid == address_space_id {
-                            entry.valid = false;
-                            entry.ts = 0;
-                            break;
-                        }
-                    }
-                }
+                self.flush_pages(vpn, page_count, |asid| asid.check(&address_space_id));
             }
+            // The level hint is ignored: these entries are all 4 KiB.
+            mode @ MMUFlushMode::ByVPNAtLevel(..) => self.flush(mode.without_level()),
         }
     }
 }
@@ -277,6 +281,62 @@ mod tests {
             tlbset.lookup(1, AddressSpaceID::NonGlobal(1), 2, false),
             Some(1)
         );
+    }
+
+    // The TLBI rules: a TLBI by ASID keeps global entries; a TLBI by VA (all
+    // ASIDs) removes every entry of the page; a TLBI by VA and ASID removes
+    // that ASID's entry and the global one (as gem5 and the architecture).
+    fn three_entries_of_page_5() -> TLB<4, 4> {
+        let mut tlb: TLB<4, 4> = TLB::new();
+        tlb.insert(5, AddressSpaceID::NonGlobal(1), 10, 1, false);
+        tlb.insert(5, AddressSpaceID::NonGlobal(2), 20, 2, false);
+        tlb.insert(6, AddressSpaceID::Global, 30, 3, false);
+        tlb
+    }
+
+    #[test]
+    fn tlb_flush_by_asid_keeps_global_and_other_asids() {
+        let mut tlb = three_entries_of_page_5();
+        tlb.flush(MMUFlushMode::ByASID(AddressSpaceID::NonGlobal(1)));
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(1), 9, false), None);
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(2), 9, false), Some(20));
+        assert_eq!(tlb.lookup(6, AddressSpaceID::NonGlobal(1), 9, false), Some(30));
+    }
+
+    #[test]
+    fn tlb_flush_by_vpn_removes_every_asid() {
+        let mut tlb = three_entries_of_page_5();
+        tlb.flush(MMUFlushMode::ByVPN(5, 1));
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(1), 9, false), None);
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(2), 9, false), None);
+        assert_eq!(tlb.lookup(6, AddressSpaceID::NonGlobal(1), 9, false), Some(30));
+    }
+
+    #[test]
+    fn tlb_flush_by_vpn_and_asid_removes_the_global_entry_too() {
+        let mut tlb: TLB<4, 4> = TLB::new();
+        tlb.insert(5, AddressSpaceID::Global, 30, 1, false);
+        tlb.insert(5, AddressSpaceID::NonGlobal(2), 20, 2, false);
+        tlb.flush(MMUFlushMode::ByVPNAndASID(5, 1, AddressSpaceID::NonGlobal(1)));
+        // The global entry is gone; ASID 2's entry of the same page stays.
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(1), 9, false), None);
+        assert_eq!(tlb.lookup(5, AddressSpaceID::NonGlobal(2), 9, false), Some(20));
+    }
+
+    #[test]
+    fn tlb_range_flush_larger_than_the_tlb() {
+        let mut tlb: TLB<4, 4> = TLB::new();
+        for vpn in 0..12 {
+            tlb.insert(vpn, AddressSpaceID::NonGlobal(1), vpn, 1, false);
+        }
+        tlb.flush(MMUFlushMode::ByVPNAndASID(2, 1000, AddressSpaceID::NonGlobal(1)));
+        let left: Vec<u64> = (0..12)
+            .filter(|&v| tlb.lookup(v, AddressSpaceID::NonGlobal(1), 9, false).is_some())
+            .collect();
+        assert_eq!(left, vec![0, 1]);
+        // The level hint is ignored by this TLB.
+        tlb.flush(MMUFlushMode::ByVPNAtLevel(0, 1, None, 2));
+        assert_eq!(tlb.lookup(0, AddressSpaceID::NonGlobal(1), 9, false), None);
     }
 
     #[test]
@@ -496,34 +556,27 @@ impl FullyAssociativeTLB {
                 self.elements.clear();
             }
             MMUFlushMode::ByASID(required_asid) => {
+                self.elements
+                    .retain(|hash, _| Self::unpack_hash(*hash).1 != required_asid);
+            }
+            // Every entry of the pages, whatever its ASID.
+            MMUFlushMode::ByVPN(vpn, page_count) => {
                 self.elements.retain(|hash, _| {
-                    let asid = match hash & 0x3FFFFF0000000 {
-                        0 => AddressSpaceID::Global,
-                        _ => AddressSpaceID::NonGlobal((hash >> 38) as u16),
-                    };
-                    asid != required_asid
+                    let entry_vpn = (hash >> 1) & 0x1FFFFFFFFF;
+                    entry_vpn.wrapping_sub(vpn & 0x1FFFFFFFFF) & 0x1FFFFFFFFF >= page_count
                 });
             }
-            MMUFlushMode::ByVPN(vpn, page_count) => {
-                for each_page in 0..page_count {
-                    let vpn = vpn + each_page;
-                    let hash = Self::pack_hash(vpn, AddressSpaceID::Global);
-                    self.elements.remove(&hash);
-                    let hash = Self::pack_hash(vpn, AddressSpaceID::NonGlobal(0));
-                    self.elements.remove(&hash);
-                }
-            }
+            // The entries of the pages for that ASID, and the global ones (TLBI VAE1).
             MMUFlushMode::ByVPNAndASID(vpn, page_count, address_space_id) => {
-                let asid = match address_space_id {
-                    AddressSpaceID::Global => AddressSpaceID::Global,
-                    AddressSpaceID::NonGlobal(asid) => AddressSpaceID::NonGlobal(asid),
-                };
-                for each_page in 0..page_count {
-                    let vpn = vpn + each_page;
-                    let hash = Self::pack_hash(vpn, asid);
-                    self.elements.remove(&hash);
-                }
+                self.elements.retain(|hash, _| {
+                    let entry_vpn = (hash >> 1) & 0x1FFFFFFFFF;
+                    let in_range =
+                        entry_vpn.wrapping_sub(vpn & 0x1FFFFFFFFF) & 0x1FFFFFFFFF < page_count;
+                    !(in_range && Self::unpack_hash(*hash).1.check(&address_space_id))
+                });
             }
+            // The level hint is ignored: these entries are all 4 KiB.
+            mode @ MMUFlushMode::ByVPNAtLevel(..) => self.flush(mode.without_level()),
         }
     }
 }
@@ -537,6 +590,52 @@ mod fa_tlb_tests {
         let mut tlbset: FullyAssociativeTLB = FullyAssociativeTLB::new(4);
         tlbset.insert(1, AddressSpaceID::NonGlobal(1), 1, 1);
         assert_eq!(tlbset.lookup(1, 1, 2), Some(1));
+    }
+
+    fn fa_entries() -> FullyAssociativeTLB {
+        let mut tlb = FullyAssociativeTLB::new(8);
+        tlb.insert(1, AddressSpaceID::NonGlobal(1), 1, 10);
+        tlb.insert(1, AddressSpaceID::NonGlobal(2), 2, 20);
+        tlb.insert(3, AddressSpaceID::Global, 3, 30);
+        tlb
+    }
+
+    #[test]
+    fn fa_flush_by_asid_keeps_global_and_other_asids() {
+        let mut tlb = fa_entries();
+        tlb.flush(MMUFlushMode::ByASID(AddressSpaceID::NonGlobal(1)));
+        assert_eq!(tlb.lookup(1, 1, 9), None);
+        assert_eq!(tlb.lookup(1, 2, 9), Some(20));
+        assert_eq!(tlb.lookup(3, 1, 9), Some(30));
+    }
+
+    #[test]
+    fn fa_flush_by_vpn_removes_every_asid() {
+        let mut tlb = fa_entries();
+        tlb.flush(MMUFlushMode::ByVPN(1, 1));
+        assert_eq!(tlb.lookup(1, 1, 9), None);
+        assert_eq!(tlb.lookup(1, 2, 9), None);
+        assert_eq!(tlb.lookup(3, 1, 9), Some(30));
+    }
+
+    #[test]
+    fn fa_flush_by_vpn_and_asid_removes_the_global_entry_too() {
+        let mut tlb = fa_entries();
+        tlb.flush(MMUFlushMode::ByVPNAndASID(1, 3, AddressSpaceID::NonGlobal(1)));
+        assert_eq!(tlb.lookup(1, 1, 9), None);
+        assert_eq!(tlb.lookup(1, 2, 9), Some(20));
+        assert_eq!(tlb.lookup(3, 2, 9), None);
+    }
+
+    #[test]
+    fn fa_flush_by_asid_with_a_kernel_page_and_asid_0() {
+        // The global bit is bit 0 of the key; high VPN bits must not be read as an ASID.
+        let mut tlb = FullyAssociativeTLB::new(8);
+        tlb.insert(0x1F_FFFF_FFF0, AddressSpaceID::Global, 1, 10);
+        tlb.insert(5, AddressSpaceID::NonGlobal(0), 2, 20);
+        tlb.flush(MMUFlushMode::ByASID(AddressSpaceID::NonGlobal(0)));
+        assert_eq!(tlb.lookup(0x1F_FFFF_FFF0, 3, 9), Some(10));
+        assert_eq!(tlb.lookup(5, 0, 9), None);
     }
 
     #[test]

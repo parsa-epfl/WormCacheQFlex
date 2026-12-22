@@ -47,6 +47,24 @@ pub enum MMUFlushMode {
     ByASID(AddressSpaceID),
     ByVPN(u64, u64),                        // (VPN, Page number)
     ByVPNAndASID(u64, u64, AddressSpaceID), // (VPN, Page number, ASID)
+    // A range TLBI with a TTL level hint (1 to 3, 4 KiB granule):
+    // (VPN, Page number, ASID or None for all ASIDs, level). gem5 removes only
+    // the entries of that level; the other TLBs ignore the hint, which the
+    // architecture allows.
+    ByVPNAtLevel(u64, u64, Option<AddressSpaceID>, u8),
+}
+
+impl MMUFlushMode {
+    /// The same invalidation without the level hint.
+    pub fn without_level(self) -> MMUFlushMode {
+        match self {
+            MMUFlushMode::ByVPNAtLevel(vpn, pages, None, _) => MMUFlushMode::ByVPN(vpn, pages),
+            MMUFlushMode::ByVPNAtLevel(vpn, pages, Some(asid), _) => {
+                MMUFlushMode::ByVPNAndASID(vpn, pages, asid)
+            }
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Copy, Clone)]

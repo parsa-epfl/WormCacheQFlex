@@ -140,6 +140,40 @@ unsafe extern "C" fn _vcpu_invalidate_cache(
 ) {
 }
 
+/// The invalidation QEMU reports (qemu_plugin_flushing_local_tlb_t). `mode`
+/// bits 7:0 are the kind (QEMU_PLUGIN_TLB_FLUSH_*), bits 9:8 the TTL level
+/// hint of a range TLBI (0: none).
+fn flush_mode_from_qemu(mode: u32, asid: u64, vpn: u64, page_count: u64) -> MMUFlushMode {
+    let asid = AddressSpaceID::NonGlobal(asid as u16);
+    let level = ((mode >> 8) & 0b11) as u8;
+    match (mode & 0xff, level) {
+        (0, _) => MMUFlushMode::All,
+        (1, _) => MMUFlushMode::ByASID(asid),
+        (2, 0) => MMUFlushMode::ByVPN(vpn, page_count),
+        (3, 0) => MMUFlushMode::ByVPNAndASID(vpn, page_count, asid),
+        (2, level) => MMUFlushMode::ByVPNAtLevel(vpn, page_count, None, level),
+        (3, level) => MMUFlushMode::ByVPNAtLevel(vpn, page_count, Some(asid), level),
+        _ => unreachable!("unknown TLB invalidation mode {mode:#x}"),
+    }
+}
+
+#[cfg(test)]
+mod flush_mode_tests {
+    use super::*;
+
+    #[test]
+    fn flush_modes_from_qemu() {
+        let a = AddressSpaceID::NonGlobal(0x1234);
+        let m = |mode| format!("{:?}", flush_mode_from_qemu(mode, 0x1234, 0x40, 8));
+        assert_eq!(m(0), format!("{:?}", MMUFlushMode::All));
+        assert_eq!(m(1), format!("{:?}", MMUFlushMode::ByASID(a)));
+        assert_eq!(m(2), format!("{:?}", MMUFlushMode::ByVPN(0x40, 8)));
+        assert_eq!(m(3), format!("{:?}", MMUFlushMode::ByVPNAndASID(0x40, 8, a)));
+        assert_eq!(m(2 | 3 << 8), format!("{:?}", MMUFlushMode::ByVPNAtLevel(0x40, 8, None, 3)));
+        assert_eq!(m(3 | 2 << 8), format!("{:?}", MMUFlushMode::ByVPNAtLevel(0x40, 8, Some(a), 2)));
+    }
+}
+
 unsafe extern "C" fn vcpu_invalid_tlb(
     vcpu_idx: u32,
     mode: u32,
@@ -148,17 +182,7 @@ unsafe extern "C" fn vcpu_invalid_tlb(
     page_count: u64,
 ) {
     unsafe {
-        let info = if mode == 0 {
-            MMUFlushMode::All
-        } else if mode == 1 {
-            MMUFlushMode::ByASID(AddressSpaceID::NonGlobal(asid as u16))
-        } else if mode == 2 {
-            MMUFlushMode::ByVPN(vpn, page_count)
-        } else if mode == 3 {
-            MMUFlushMode::ByVPNAndASID(vpn, page_count, AddressSpaceID::NonGlobal(asid as u16))
-        } else {
-            unreachable!()
-        };
+        let info = flush_mode_from_qemu(mode, asid, vpn, page_count);
 
         if parameter::MEASURE_HALF_OF_CORES && vcpu_idx >= parameter::CORE_COUNT as u32 / 2 {
             // (*DUMMY_PLUGIN).flush_mmu(vcpu_idx - parameter::CORE_COUNT as u32 / 2, info);
