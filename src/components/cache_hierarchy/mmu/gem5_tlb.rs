@@ -116,32 +116,119 @@ impl Gem5TLBEntry {
     }
 }
 
-// Nested like the TLBs in mmus-N.json, which is the format gem5's
-// ArmVATranslator::parseJSON reads.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-struct Gem5TLBSet {
-    entries: Vec<Gem5TLBEntry>,
+// One set: WAYS slots, like gem5's ways. An empty slot holds an entry with
+// `valid == false`, as in gem5's TlbEntry. An invalidated entry leaves its
+// slot empty and nothing moves; a new entry takes the lowest empty slot, and
+// in a full set the least recently used entry, the lowest slot on a tie. The
+// slot number is then gem5's way number, and LRU ties are broken as in gem5
+// (LRU::getVictim keeps the first of equal stamps, and an empty way has stamp
+// 0, older than any entry). `empty` counts the empty slots, so that a full
+// set does not search for one.
+#[derive(Debug, Clone)]
+struct Gem5TLBSet<const WAYS: usize> {
+    slots: Vec<Gem5TLBEntry>,
+    empty: usize,
 }
 
-impl Gem5TLBSet {
-    fn insert(&mut self, entry: Gem5TLBEntry, ways: usize) {
-        let set = &mut self.entries;
-        if set.len() < ways {
-            set.push(entry);
-        } else {
-            let victim = (0..set.len()).min_by_key(|&i| set[i].ts).unwrap();
-            set[victim] = entry;
+const EMPTY_SLOT: Gem5TLBEntry = Gem5TLBEntry {
+    valid: false,
+    ts: 0,
+    asid: AddressSpaceID::Global,
+    vpn: 0,
+    ppn: 0,
+    n: 12,
+    misc_regs: MiscRegs {
+        cpsr: 0,
+        sctlr_el1: 0,
+        tcr_el1: 0,
+        ttbr0_el1: 0,
+        ttbr1_el1: 0,
+        mair_el1: 0,
+    },
+};
+
+impl<const WAYS: usize> Default for Gem5TLBSet<WAYS> {
+    fn default() -> Self {
+        Self {
+            slots: vec![EMPTY_SLOT; WAYS],
+            empty: WAYS,
         }
+    }
+}
+
+impl<const WAYS: usize> Gem5TLBSet<WAYS> {
+    fn iter(&self) -> impl Iterator<Item = &Gem5TLBEntry> {
+        self.slots.iter().filter(|e| e.valid)
+    }
+
+    fn insert(&mut self, entry: Gem5TLBEntry) {
+        debug_assert!(entry.valid);
+        let slot = if self.empty > 0 {
+            self.empty -= 1;
+            self.slots.iter().position(|e| !e.valid).unwrap()
+        } else {
+            // min_by_key returns the first of equal minimums: the lowest slot.
+            (0..WAYS).min_by_key(|&i| self.slots[i].ts).unwrap()
+        };
+        self.slots[slot] = entry;
     }
 
     fn flush(&mut self, mode: &MMUFlushMode) {
-        self.entries.retain(|e| !e.is_flushed_by(mode));
+        for e in self.slots.iter_mut() {
+            if e.valid && e.is_flushed_by(mode) {
+                e.valid = false;
+                self.empty += 1;
+            }
+        }
+    }
+}
+
+// Saved nested like the TLBs in mmus-N.json, which is the format gem5's
+// ArmVATranslator::parseJSON reads: {"entries": [...]}, only the filled slots,
+// least recently used first. A reload puts them into slots 0, 1, 2... in that
+// order, which is the layout gem5's TLBRestorer gives the same file (it
+// inserts the least recently used entry first into an empty TLB).
+#[derive(Serialize)]
+struct SavedSetRef<'a> {
+    entries: Vec<&'a Gem5TLBEntry>,
+}
+
+#[derive(Deserialize)]
+struct SavedSet {
+    entries: Vec<Gem5TLBEntry>,
+}
+
+impl<const WAYS: usize> Serialize for Gem5TLBSet<WAYS> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut entries: Vec<&Gem5TLBEntry> = self.iter().collect();
+        // Stable: equal timestamps keep their slot order.
+        entries.sort_by_key(|e| e.ts);
+        SavedSetRef { entries }.serialize(serializer)
+    }
+}
+
+impl<'de, const WAYS: usize> Deserialize<'de> for Gem5TLBSet<WAYS> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut saved = SavedSet::deserialize(deserializer)?;
+        if saved.entries.len() > WAYS {
+            return Err(serde::de::Error::custom(format!(
+                "a TLB set of {WAYS} ways holds {} entries in the file",
+                saved.entries.len()
+            )));
+        }
+        saved.entries.sort_by_key(|e| e.ts);
+        let mut set = Self::default();
+        for (slot, entry) in saved.entries.into_iter().enumerate() {
+            set.slots[slot] = entry;
+        }
+        set.empty = set.slots.iter().filter(|e| !e.valid).count();
+        Ok(set)
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Gem5L1TLB<const ENTRIES: usize> {
-    entries: Vec<Gem5TLBSet>,
+    entries: Vec<Gem5TLBSet<ENTRIES>>,
 }
 
 impl<const ENTRIES: usize> Default for Gem5L1TLB<ENTRIES> {
@@ -153,23 +240,25 @@ impl<const ENTRIES: usize> Default for Gem5L1TLB<ENTRIES> {
 }
 
 impl<const ENTRIES: usize> Gem5L1TLB<ENTRIES> {
-    fn set(&mut self) -> &mut Vec<Gem5TLBEntry> {
-        &mut self.entries[0].entries
+    /// The valid entries, in slot order (recency is in `ts`).
+    pub fn entries(&self) -> impl Iterator<Item = &Gem5TLBEntry> {
+        self.entries[0].iter()
     }
 
-    /// The valid entries, in no particular order (recency is in `ts`).
-    pub fn entries(&self) -> &[Gem5TLBEntry] {
-        &self.entries[0].entries
+    /// Every slot, empty ones (`valid == false`) included; slot i is gem5's way i.
+    pub fn slots(&self) -> &[Gem5TLBEntry] {
+        &self.entries[0].slots
     }
 
     // gem5 scans from its most recent entry and stops at the first match, so
     // when two entries cover the address (e.g. a global and a non-global
     // one), the most recent one wins. Do the same.
     fn lookup(&mut self, va: u64, asid: AddressSpaceID, ts: u64) -> bool {
-        let hit = self
-            .set()
+        // `covers` first: most slots fail it, so the validity check is rarely needed.
+        let hit = self.entries[0]
+            .slots
             .iter_mut()
-            .filter(|e| e.covers(va) && e.asid.check(&asid))
+            .filter(|e| e.covers(va) && e.valid && e.asid.check(&asid))
             .max_by_key(|e| e.ts);
         match hit {
             Some(entry) => {
@@ -181,7 +270,7 @@ impl<const ENTRIES: usize> Gem5L1TLB<ENTRIES> {
     }
 
     fn insert(&mut self, entry: Gem5TLBEntry) {
-        self.entries[0].insert(entry, ENTRIES);
+        self.entries[0].insert(entry);
     }
 
     pub fn flush(&mut self, mode: MMUFlushMode) {
@@ -192,7 +281,7 @@ impl<const ENTRIES: usize> Gem5L1TLB<ENTRIES> {
 // The set of an entry depends on its page size, as in gem5's TLBSetAssociative.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Gem5L2TLB<const SETS: usize, const WAYS: usize> {
-    entries: Vec<Gem5TLBSet>,
+    entries: Vec<Gem5TLBSet<WAYS>>,
 }
 
 impl<const SETS: usize, const WAYS: usize> Default for Gem5L2TLB<SETS, WAYS> {
@@ -205,13 +294,13 @@ impl<const SETS: usize, const WAYS: usize> Default for Gem5L2TLB<SETS, WAYS> {
 
 impl<const SETS: usize, const WAYS: usize> Gem5L2TLB<SETS, WAYS> {
     // vpn is the page number at the entry's own page size.
-    fn set(&mut self, vpn: u64) -> &mut Gem5TLBSet {
+    fn set(&mut self, vpn: u64) -> &mut Gem5TLBSet<WAYS> {
         &mut self.entries[(vpn % SETS as u64) as usize]
     }
 
-    /// The valid entries, in no particular order (recency is in `ts`).
+    /// The valid entries, set by set in slot order (recency is in `ts`).
     pub fn entries(&self) -> impl Iterator<Item = &Gem5TLBEntry> {
-        self.entries.iter().flat_map(|set| &set.entries)
+        self.entries.iter().flat_map(|set| set.iter())
     }
 
     // The page size is not known before the lookup, so each one is tried.
@@ -219,9 +308,9 @@ impl<const SETS: usize, const WAYS: usize> Gem5L2TLB<SETS, WAYS> {
         for n in PAGE_SHIFTS {
             let hit = self
                 .set(va >> n)
-                .entries
+                .slots
                 .iter_mut()
-                .find(|e| e.n == n && e.covers(va) && e.asid.check(&asid));
+                .find(|e| e.n == n && e.covers(va) && e.valid && e.asid.check(&asid));
             if let Some(entry) = hit {
                 entry.ts = ts;
                 return Some(entry.clone());
@@ -231,7 +320,7 @@ impl<const SETS: usize, const WAYS: usize> Gem5L2TLB<SETS, WAYS> {
     }
 
     fn insert(&mut self, entry: Gem5TLBEntry) {
-        self.set(entry.vpn).insert(entry, WAYS);
+        self.set(entry.vpn).insert(entry);
     }
 
     pub fn flush(&mut self, mode: MMUFlushMode) {
@@ -355,7 +444,7 @@ mod tests {
             CPSR.with(|c| c.set(i << 28));
             tlbs.access::<HugePageISA>(0x4000_0000 + i * 4096, i + 1, false);
         }
-        assert_eq!(tlbs.dtlb.entries().len(), 1);
+        assert_eq!(tlbs.dtlb.entries().count(), 1);
         assert_eq!(tlbs.stlb.entries().count(), 1);
         let e = tlbs.stlb.entries().next().unwrap();
         assert_eq!((e.n, e.vpn, e.ppn), (21, 0x4000_0000 >> 21, 0x4000_0000 >> 21));
@@ -366,7 +455,7 @@ mod tests {
         let mut tlbs = SmallTLBs::default();
         tlbs.access::<HugePageISA>(0x4000_0000, 1, false);
         tlbs.flush(MMUFlushMode::ByVPN((0x4000_0000 + 5 * 4096) >> 12, 1));
-        assert!(tlbs.dtlb.entries().is_empty());
+        assert!(tlbs.dtlb.entries().next().is_none());
         assert_eq!(tlbs.stlb.entries().count(), 0);
     }
 
@@ -377,7 +466,7 @@ mod tests {
         tlbs.access::<HugePageISA>(PAGE, 2, false);
         tlbs.access::<HugePageISA>(0, 3, false);
         tlbs.access::<HugePageISA>(2 * PAGE, 4, false);
-        assert_eq!(vpns(tlbs.dtlb.entries().iter()), vec![0, 2]);
+        assert_eq!(vpns(tlbs.dtlb.entries()), vec![0, 2]);
     }
 
     #[test]
@@ -389,7 +478,7 @@ mod tests {
         tlbs.access::<HugePageISA>(0, 3, false);
         // Page 0 is the most recent in the L1 TLB, but the oldest in the L2 TLB.
         tlbs.access::<HugePageISA>(8 * PAGE, 4, false);
-        assert_eq!(vpns(tlbs.dtlb.entries().iter()), vec![0, 8]);
+        assert_eq!(vpns(tlbs.dtlb.entries()), vec![0, 8]);
         assert_eq!(vpns(tlbs.stlb.entries()), vec![4, 8]);
     }
 
@@ -400,7 +489,7 @@ mod tests {
         tlbs.access::<HugePageISA>(4 * PAGE, 2, false);
         // The L2 TLB is shared: the ITLB misses, and the L2 hits.
         tlbs.access::<HugePageISA>(0, 3, true);
-        assert_eq!(vpns(tlbs.itlb.entries().iter()), vec![0]);
+        assert_eq!(vpns(tlbs.itlb.entries()), vec![0]);
         assert_eq!(tlbs.stlb.entries().count(), 2);
         tlbs.access::<HugePageISA>(8 * PAGE, 4, true);
         assert_eq!(vpns(tlbs.stlb.entries()), vec![0, 8]);
@@ -425,7 +514,7 @@ mod tests {
         tlb.insert(entry(0x10, AddressSpaceID::NonGlobal(7), 2));
         tlb.insert(entry(0x10, AddressSpaceID::NonGlobal(8), 3));
         tlb.flush(MMUFlushMode::ByVPNAndASID(0x10, 1, AddressSpaceID::NonGlobal(7)));
-        let left: Vec<AddressSpaceID> = tlb.set().iter().map(|e| e.asid).collect();
+        let left: Vec<AddressSpaceID> = tlb.entries().map(|e| e.asid).collect();
         assert_eq!(left, vec![AddressSpaceID::NonGlobal(8)]);
     }
 
@@ -435,7 +524,7 @@ mod tests {
         tlb.insert(entry(0x10, AddressSpaceID::Global, 1));
         tlb.insert(entry(0x20, AddressSpaceID::NonGlobal(7), 2));
         tlb.flush(MMUFlushMode::ByASID(AddressSpaceID::NonGlobal(7)));
-        let left: Vec<AddressSpaceID> = tlb.set().iter().map(|e| e.asid).collect();
+        let left: Vec<AddressSpaceID> = tlb.entries().map(|e| e.asid).collect();
         assert_eq!(left, vec![AddressSpaceID::Global]);
     }
 
@@ -445,7 +534,7 @@ mod tests {
         let va = 7 * PAGE + (2 << 12);
         tlb.insert(Gem5TLBEntry { n: 21, ..entry(va >> 21, AddressSpaceID::Global, 1) });
         tlb.insert(entry((va >> 12) + 1, AddressSpaceID::Global, 2));
-        assert_eq!(tlb.entries[3].entries.len(), 2);
+        assert_eq!(tlb.entries[3].iter().count(), 2);
         let asid = AddressSpaceID::NonGlobal(7);
         assert_eq!(tlb.lookup(va, asid, 3).unwrap().n, 21);
         // Covered by both entries: the smallest page size is found first.
@@ -506,7 +595,110 @@ mod tests {
         tlb.insert(entry(0x10, AddressSpaceID::Global, 5));
         tlb.insert(entry(0x10, AddressSpaceID::NonGlobal(7), 1));
         assert!(tlb.lookup(0x10 << 12, AddressSpaceID::NonGlobal(7), 9));
-        let ts: Vec<u64> = tlb.set().iter().map(|e| e.ts).collect();
+        let ts: Vec<u64> = tlb.entries().map(|e| e.ts).collect();
         assert_eq!(ts, vec![9, 1]);
+    }
+
+    // The slot contents of a small L1 TLB, as vpns (None = empty).
+    fn slot_vpns<const E: usize>(tlb: &Gem5L1TLB<E>) -> Vec<Option<u64>> {
+        tlb.slots()
+            .iter()
+            .map(|e| e.valid.then_some(e.vpn))
+            .collect()
+    }
+
+    #[test]
+    fn invalidated_slot_is_refilled_first_and_ties_go_to_the_lowest_slot() {
+        let asid = AddressSpaceID::NonGlobal(7);
+        let mut tlb: Gem5L1TLB<4> = Gem5L1TLB::default();
+        // A, B, C, D in slots 0 to 3; C is the oldest.
+        for (vpn, ts) in [(0xa, 10), (0xb, 11), (0xc, 3), (0xd, 12)] {
+            tlb.insert(entry(vpn, asid, ts));
+        }
+        // Invalidating B leaves slot 1 empty; nothing moves.
+        tlb.flush(MMUFlushMode::ByVPN(0xb, 1));
+        assert_eq!(slot_vpns(&tlb), vec![Some(0xa), None, Some(0xc), Some(0xd)]);
+        // E takes the empty slot 1, and is as old as C.
+        tlb.insert(entry(0xe, asid, 3));
+        assert_eq!(
+            slot_vpns(&tlb),
+            vec![Some(0xa), Some(0xe), Some(0xc), Some(0xd)]
+        );
+        // C and E tie as the oldest: gem5 evicts the lower way, slot 1 (E).
+        tlb.insert(entry(0xf, asid, 20));
+        assert_eq!(
+            slot_vpns(&tlb),
+            vec![Some(0xa), Some(0xf), Some(0xc), Some(0xd)]
+        );
+    }
+
+    #[test]
+    fn slots_match_a_plain_model_of_gem5_ways() {
+        // gem5's rule written out plainly: an invalidated way becomes empty, a new
+        // entry takes the lowest empty way, else the way with the smallest
+        // stamp, the lowest on a tie. Timestamps repeat, so ties are common.
+        let asid = AddressSpaceID::NonGlobal(7);
+        let mut tlb: Gem5L1TLB<8> = Gem5L1TLB::default();
+        let mut ways: Vec<Option<(u64, u64)>> = vec![None; 8]; // (vpn, ts)
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for step in 0..20_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let vpn = x % 24;
+            let ts = step / 3; // three operations per timestamp
+            if x % 5 == 0 {
+                tlb.flush(MMUFlushMode::ByVPN(vpn, 1));
+                for w in ways.iter_mut() {
+                    if w.is_some_and(|(v, _)| v == vpn) {
+                        *w = None;
+                    }
+                }
+            } else if !tlb.lookup(vpn << 12, asid, ts) {
+                tlb.insert(entry(vpn, asid, ts));
+                let way = match ways.iter().position(Option::is_none) {
+                    Some(w) => w,
+                    None => (0..8).min_by_key(|&i| ways[i].unwrap().1).unwrap(),
+                };
+                ways[way] = Some((vpn, ts));
+            } else {
+                let w = ways.iter_mut().flatten().find(|(v, _)| *v == vpn).unwrap();
+                w.1 = ts;
+            }
+            let want: Vec<Option<u64>> = ways.iter().map(|w| w.map(|(v, _)| v)).collect();
+            assert_eq!(slot_vpns(&tlb), want, "step {step}");
+            let set = &tlb.entries[0];
+            assert_eq!(set.empty, set.slots.iter().filter(|e| !e.valid).count());
+        }
+    }
+
+    #[test]
+    fn snapshot_holds_only_the_filled_slots_oldest_first() {
+        let asid = AddressSpaceID::NonGlobal(7);
+        let mut tlb: Gem5L1TLB<4> = Gem5L1TLB::default();
+        for (vpn, ts) in [(1, 5), (2, 1), (3, 9), (4, 3)] {
+            tlb.insert(entry(vpn, asid, ts));
+        }
+        tlb.flush(MMUFlushMode::ByVPN(3, 1));
+        // gem5's ArmVATranslator::parseJSON format: {"entries": [{"entries": [...]}]},
+        // with entries only: no null for the empty slot.
+        let json = serde_json::to_value(&tlb).unwrap();
+        let saved = json["entries"][0]["entries"].as_array().unwrap();
+        let ts: Vec<u64> = saved.iter().map(|e| e["ts"].as_u64().unwrap()).collect();
+        assert_eq!(ts, vec![1, 3, 5]);
+        // A reload fills slots 0, 1, 2 least recently used first, as gem5's TLBRestorer does.
+        let loaded: Gem5L1TLB<4> = serde_json::from_value(json).unwrap();
+        assert_eq!(slot_vpns(&loaded), vec![Some(2), Some(4), Some(1), None]);
+    }
+
+    #[test]
+    fn snapshot_with_more_entries_than_ways_is_rejected() {
+        let asid = AddressSpaceID::NonGlobal(7);
+        let mut big: Gem5L1TLB<4> = Gem5L1TLB::default();
+        for vpn in 0..3 {
+            big.insert(entry(vpn, asid, vpn + 1));
+        }
+        let json = serde_json::to_value(&big).unwrap();
+        assert!(serde_json::from_value::<Gem5L1TLB<2>>(json).is_err());
     }
 }

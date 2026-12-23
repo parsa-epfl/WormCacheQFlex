@@ -164,13 +164,22 @@ struct Counts {
     lines_differing_from_gem5: u64,
 }
 
-// The entries of the ITLB or the DTLB.
-fn tlb_entries(tlbs: &Tlbs, is_instruction: bool) -> &[Gem5TLBEntry] {
+// The slots of the ITLB or the DTLB (slot i is gem5's way i; empty: valid == false).
+fn tlb_slots(tlbs: &Tlbs, is_instruction: bool) -> &[Gem5TLBEntry] {
     if is_instruction {
-        tlbs.itlb.entries()
+        tlbs.itlb.slots()
     } else {
-        tlbs.dtlb.entries()
+        tlbs.dtlb.slots()
     }
+}
+
+// The valid entries of the ITLB or the DTLB, in slot order.
+fn tlb_entries(tlbs: &Tlbs, is_instruction: bool) -> Vec<Gem5TLBEntry> {
+    tlb_slots(tlbs, is_instruction)
+        .iter()
+        .filter(|e| e.valid)
+        .cloned()
+        .collect()
 }
 
 // Flushes only the ITLB or only the DTLB. gem5 applies a TLBI to each of its
@@ -227,30 +236,38 @@ fn replay_trace(tlbs: &mut Tlbs, is_instruction: bool, trace: &str, out_trace: &
                     }
                 });
 
-                let before = tlb_entries(tlbs, is_instruction).to_vec();
+                let before = tlb_slots(tlbs, is_instruction).to_vec();
                 // The traces are per L1 TLB, so this test does not cover the L2 TLB.
                 // Keep it empty: every L1 miss then takes the trace's translation.
                 tlbs.stlb.flush(MMUFlushMode::All);
                 tlbs.access::<TraceISA>(va, ts, is_instruction);
-                let after = tlb_entries(tlbs, is_instruction);
+                let after = tlb_slots(tlbs, is_instruction);
 
-                // A hit changes one entry's ts in place; a miss pushes a new
-                // entry or replaces the evicted one at its index.
-                let (res, index, entry, evicted) = if after.len() > before.len() {
-                    ("M", None, after.last().unwrap().clone(), None)
+                // A hit changes one entry's ts in place; a miss fills an empty
+                // slot or replaces the evicted entry in its slot.
+                let i = (0..before.len())
+                    .find(|&i| {
+                        let (b, a) = (&before[i], &after[i]);
+                        match (b.valid, a.valid) {
+                            (true, true) => b.ts != a.ts || !same_mapping(b, a),
+                            (false, false) => false,
+                            _ => true,
+                        }
+                    })
+                    .expect("the model changed no entry");
+                let new = after[i].clone();
+                assert!(new.valid, "the model emptied a slot on a lookup");
+                let b = &before[i];
+                let (res, index, entry, evicted) = if !b.valid {
+                    ("M", None, new, None)
+                } else if same_mapping(b, &new) {
+                    // Index of the hit entry in recency order: the number of
+                    // entries used more recently (0 = most recent). gem5's
+                    // index= counts the same way (valid entries only).
+                    let index = before.iter().filter(|e| e.valid && e.ts > b.ts).count();
+                    ("H", Some(index), new, None)
                 } else {
-                    let i = (0..before.len())
-                        .find(|&i| before[i].ts != after[i].ts || !same_mapping(&before[i], &after[i]))
-                        .expect("the model changed no entry");
-                    if same_mapping(&before[i], &after[i]) {
-                        // Index of the hit entry in recency order: the number of
-                        // entries used more recently (0 = most recent). gem5's
-                        // index= counts the same way (valid entries only).
-                        let index = before.iter().filter(|e| e.ts > before[i].ts).count();
-                        ("H", Some(index), after[i].clone(), None)
-                    } else {
-                        ("M", None, after[i].clone(), Some(before[i].clone()))
-                    }
+                    ("M", None, new, Some(b.clone()))
                 };
                 ts += 1;
                 if res == "H" {
@@ -294,7 +311,7 @@ fn replay_trace(tlbs: &mut Tlbs, is_instruction: bool, trace: &str, out_trace: &
                     op => panic!("line {}: unknown TLBI op {op}", line_no + 1),
                 };
 
-                let before = tlb_entries(tlbs, is_instruction).to_vec();
+                let before = tlb_entries(tlbs, is_instruction);
                 flush_one(tlbs, is_instruction, mode);
                 let after = tlb_entries(tlbs, is_instruction);
                 // gem5 lists removed entries in table order, most recent first.
